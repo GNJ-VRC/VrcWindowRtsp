@@ -1,0 +1,25 @@
+# .NET ビルド成果物
+bin/
+obj/
+dist/
+.vs/
+*.user
+*.suo
+*.cache
+*.pdb
+
+# 外部バイナリ（サイズ制限・ライセンス分離のためリポジトリに含めない）
+tools/
+*.exe
+*.dll
+
+# 実行時設定・ガードファイル・ログ
+config.json
+mute_guard.json
+audio_route_guard.json
+error.log
+*.tmp
+
+# OS / エディタ一時ファイル
+.DS_Store
+Thumbs.db

@@ -32,9 +32,13 @@ public sealed record MuteGuardEntry(
 public sealed record AudioEndpointInfo(
     string Id,
     string FriendlyName,
-    bool IsPreferredVirtualSink)
+    bool IsPreferredVirtualSink,
+    bool IsDisabled = false)
 {
-    public override string ToString() => FriendlyName;
+    /// <summary>ドロップダウン表示名。Windows 側で無効化されているデバイスは「（無効）」を付けて区別する。</summary>
+    public string DisplayName => IsDisabled ? $"（無効）{FriendlyName}" : FriendlyName;
+
+    public override string ToString() => DisplayName;
 }
 
 /// <summary>

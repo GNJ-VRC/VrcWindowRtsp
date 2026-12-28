@@ -67,9 +67,19 @@ public sealed class ProcessAudioMuter : IDisposable
 
     /// <summary>
     /// 退避先候補となる非既定のアクティブ再生デバイス一覧を列挙する。
-    /// 仮想・補助スピーカー系デバイスを上位に並べる。
+    /// 仮想・補助スピーカー系デバイスを上位に並べる。実際の退避に使えるのはこの一覧のデバイスだけ。
     /// </summary>
     public static List<AudioEndpointInfo> EnumerateSinkCandidates()
+        => EnumerateNonDefaultEndpoints(WasapiInterop.DEVICE_STATE_ACTIVE);
+
+    /// <summary>
+    /// Windows 側で無効化されている再生デバイス一覧を列挙する。
+    /// 画面での表示・案内専用で、有効化されるまで退避先としては使用しない。
+    /// </summary>
+    public static List<AudioEndpointInfo> EnumerateDisabledSinks()
+        => EnumerateNonDefaultEndpoints(WasapiInterop.DEVICE_STATE_DISABLED);
+
+    private static List<AudioEndpointInfo> EnumerateNonDefaultEndpoints(uint deviceState)
     {
         var results = new List<AudioEndpointInfo>();
         WasapiInterop.IMMDeviceEnumerator? enumerator = null;
@@ -100,7 +110,7 @@ public sealed class ProcessAudioMuter : IDisposable
                 }
             }
 
-            if (enumerator.EnumAudioEndpoints(WasapiInterop.ERender, WasapiInterop.DEVICE_STATE_ACTIVE, out devices) < 0 ||
+            if (enumerator.EnumAudioEndpoints(WasapiInterop.ERender, deviceState, out devices) < 0 ||
                 devices == null)
             {
                 return results;
@@ -119,7 +129,11 @@ public sealed class ProcessAudioMuter : IDisposable
 
                     var friendly = GetDeviceFriendlyName(dev) ?? id;
                     var isVirtual = VirtualSinkKeywords.Any(k => friendly.Contains(k, StringComparison.OrdinalIgnoreCase));
-                    results.Add(new AudioEndpointInfo(id, friendly, isVirtual));
+                    results.Add(new AudioEndpointInfo(
+                        id,
+                        friendly,
+                        isVirtual,
+                        IsDisabled: deviceState == WasapiInterop.DEVICE_STATE_DISABLED));
                 }
                 finally
                 {

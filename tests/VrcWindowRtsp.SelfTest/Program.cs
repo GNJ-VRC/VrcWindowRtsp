@@ -32,6 +32,30 @@ void Assert(bool condition, string message)
     if (!condition) throw new InvalidOperationException(message);
 }
 
+// 指定プロセスが待受中の TCP / UDP エンドポイントを netstat から取得する（IPv4 / IPv6）
+List<string> GetListeningEndpoints(int processId)
+{
+    using var netstat = Process.Start(new ProcessStartInfo
+    {
+        FileName = Path.Combine(Environment.SystemDirectory, "netstat.exe"),
+        Arguments = "-ano",
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        RedirectStandardOutput = true
+    }) ?? throw new InvalidOperationException("netstat の起動に失敗しました。");
+    var output = netstat.StandardOutput.ReadToEnd();
+    netstat.WaitForExit();
+
+    return output.Split('\n')
+        .Select(line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        .Where(c => c.Length >= 4 && c[^1] == processId.ToString())
+        // TCP は待受（相手側ポートが 0）のみ、UDP は開いているものすべて
+        .Where(c => c[0] == "UDP" || (c[0] == "TCP" && c[2].EndsWith(":0")))
+        .Select(c => $"{c[0]} {c[1]}")
+        .Distinct()
+        .ToList();
+}
+
 // 1. x64 構造体レイアウト検証
 RunTest("構造体サイズ検証 (JobObject / PROPVARIANT)", () =>
 {
@@ -67,6 +91,8 @@ RunTest("MediaMtxHost 127.0.0.1固定・TCP限定・録画無効YAML生成", () 
     Assert(yaml.Contains("rtmp: no"), "rtmp が無効化されていません。");
     Assert(yaml.Contains("hls: no"), "hls が無効化されていません。");
     Assert(yaml.Contains("webrtc: no"), "webrtc が無効化されていません。");
+    Assert(yaml.Contains("srt: no"), "srt が無効化されていません。");
+    Assert(yaml.Contains("moq: no"), "moq が無効化されていません（既定で有効なため、外向きに 8892 / 8893 が開きます）。");
     Assert(yaml.Contains("api: no"), "api が無効化されていません。");
     Assert(yaml.Contains("playback: no"), "playback が無効化されていません。");
     Assert(yaml.Contains("pathDefaults:\n  record: no") || yaml.Contains("record: no"), "record: no が明示されていません。");
@@ -374,6 +400,12 @@ RunTest("実バイナリ結合 (MediaMTX + SyncStreamPipeline + FFmpeg)", () =>
     Assert(fault == null, $"配信中に異常終了: {fault}");
     Assert(ffmpeg.IsRunning, $"FFmpeg が停止しています: {ffmpeg.RecentErrors}");
     Assert(mtx.IsRunning, $"MediaMTX が停止しています: {mtx.RecentLogs}");
+
+    // MediaMTX の新機能が既定で有効になっても気づけるよう、実際の待受が 127.0.0.1 の RTSP だけであることを確認
+    var endpoints = GetListeningEndpoints(mtx.ProcessId!.Value);
+    Console.WriteLine($"       MediaMTX 待受: {string.Join(", ", endpoints)}");
+    Assert(endpoints.SequenceEqual(new[] { $"TCP 127.0.0.1:{testPort}" }),
+        $"127.0.0.1:{testPort} (TCP) 以外の待受があります: {string.Join(", ", endpoints)}");
     Console.WriteLine($"       送出OK: 映像={pipeline.SentVideoFrames}f, 音声={pipeline.SentAudioChunks}chunks");
 
     pipeline.Stop();

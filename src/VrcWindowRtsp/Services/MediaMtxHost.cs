@@ -9,7 +9,7 @@ namespace VrcWindowRtsp.Services;
 
 /// <summary>
 /// MediaMTX を 127.0.0.1・RTSP over TCP 専用で起動・終了管理するホスト。
-/// 外部ネットワークや他プロトコル（RTMP / HLS / WebRTC / API 等）はすべて無効化する。
+/// 外部ネットワークや他プロトコル（RTMP / HLS / WebRTC / SRT / MoQ / API 等）はすべて無効化する。
 /// </summary>
 public sealed class MediaMtxHost : IDisposable
 {
@@ -20,6 +20,7 @@ public sealed class MediaMtxHost : IDisposable
     private bool _disposed;
 
     public bool IsRunning => _process != null && !_process.HasExited;
+    public int? ProcessId => _process?.Id;
     public event Action<string>? ExitedUnexpectedly;
 
     public string RecentLogs
@@ -69,6 +70,7 @@ rtmp: no
 hls: no
 webrtc: no
 srt: no
+moq: no
 
 pathDefaults:
   record: no

@@ -79,6 +79,58 @@ public sealed class ProcessAudioMuter : IDisposable
     public static List<AudioEndpointInfo> EnumerateDisabledSinks()
         => EnumerateNonDefaultEndpoints(WasapiInterop.DEVICE_STATE_DISABLED);
 
+    /// <summary>
+    /// 「既定」「既定の通信」になっている再生デバイスを列挙する（案内表示専用。同じデバイスは1件にまとめる）。
+    /// </summary>
+    public static List<DefaultEndpointInfo> EnumerateDefaultEndpoints()
+    {
+        var results = new List<DefaultEndpointInfo>();
+        WasapiInterop.IMMDeviceEnumerator? enumerator = null;
+        try
+        {
+            enumerator = (WasapiInterop.IMMDeviceEnumerator)new WasapiInterop.MMDeviceEnumerator();
+            foreach (var role in new[] { WasapiInterop.ERoleConsole, WasapiInterop.ERoleMultimedia, WasapiInterop.ERoleCommunications })
+            {
+                WasapiInterop.IMMDevice? dev = null;
+                try
+                {
+                    if (enumerator.GetDefaultAudioEndpoint(WasapiInterop.ERender, role, out dev) < 0 || dev == null) continue;
+                    if (dev.GetId(out var id) < 0 || string.IsNullOrEmpty(id)) continue;
+
+                    var isComm = role == WasapiInterop.ERoleCommunications;
+                    var index = results.FindIndex(d => d.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+                    if (index < 0)
+                    {
+                        results.Add(new DefaultEndpointInfo(id, GetDeviceFriendlyName(dev) ?? id, !isComm, isComm));
+                    }
+                    else
+                    {
+                        var known = results[index];
+                        results[index] = known with
+                        {
+                            IsDefault = known.IsDefault || !isComm,
+                            IsCommunications = known.IsCommunications || isComm
+                        };
+                    }
+                }
+                finally
+                {
+                    if (dev != null) try { Marshal.ReleaseComObject(dev); } catch { }
+                }
+            }
+        }
+        catch
+        {
+            // 案内用のため、取得できた分だけ返す
+        }
+        finally
+        {
+            if (enumerator != null) try { Marshal.ReleaseComObject(enumerator); } catch { }
+        }
+
+        return results;
+    }
+
     private static List<AudioEndpointInfo> EnumerateNonDefaultEndpoints(uint deviceState)
     {
         var results = new List<AudioEndpointInfo>();

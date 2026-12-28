@@ -515,21 +515,41 @@ RunTest("退避先デバイス 案内表示の判定", () =>
 {
     var on = new AudioEndpointInfo("id-on", "有効スピーカー", false);
     var off = new AudioEndpointInfo("id-off", "モニター", false, IsDisabled: true);
+    var one = new[] { new DefaultEndpointInfo("id-main", "ヘッドホン", true, true) };
+    var split = new[]
+    {
+        new DefaultEndpointInfo("id-main", "ヘッドホン", true, false),
+        new DefaultEndpointInfo("id-comm", "オーディオIF", false, true)
+    };
 
     Assert(SinkDeviceGuidance.SelectVisibleDevices(new[] { on }, new[] { off }).SequenceEqual(new[] { on }),
         "有効な退避先があるのに無効デバイスが一覧に出ています。");
     Assert(SinkDeviceGuidance.SelectVisibleDevices(Array.Empty<AudioEndpointInfo>(), new[] { off }).SequenceEqual(new[] { off }),
         "有効な退避先0件のときに無効デバイスが一覧に出ていません。");
 
-    Assert(SinkDeviceGuidance.Build(new[] { on, off }, "") == string.Empty, "有効な退避先があるのに案内が出ています。");
-    Assert(SinkDeviceGuidance.Build(new[] { on, off }, "id-on") == string.Empty, "有効デバイス選択時に案内が出ています。");
+    Assert(SinkDeviceGuidance.Build(new[] { on, off }, "", one) == string.Empty, "有効な退避先があるのに案内が出ています。");
+    Assert(SinkDeviceGuidance.Build(new[] { on, off }, "id-on", one) == string.Empty, "有効デバイス選択時に案内が出ています。");
 
-    var none = SinkDeviceGuidance.Build(new[] { off }, "");
+    var none = SinkDeviceGuidance.Build(new[] { off }, "", one);
     Assert(none.Contains("既定・既定の通信デバイスは") && none.Contains("（無効）"), "有効な退避先0件の案内が出ていません。");
-    Assert(SinkDeviceGuidance.Build(Array.Empty<AudioEndpointInfo>(), null).Contains("サウンド設定を開く"), "デバイス0件の案内が出ていません。");
+    Assert(SinkDeviceGuidance.Build(Array.Empty<AudioEndpointInfo>(), null, one).Contains("サウンド設定を開く"), "デバイス0件の案内が出ていません。");
 
-    var selected = SinkDeviceGuidance.Build(new[] { on, off }, "ID-OFF");
+    var selected = SinkDeviceGuidance.Build(new[] { on, off }, "ID-OFF", one);
     Assert(selected.Contains("「モニター」") && selected.Contains("無効なデバイスの表示") && selected.Contains("「有効」を押す") && selected.Contains("一覧を更新"), "無効デバイス選択時の案内が不正です。");
+    Assert(selected.Contains("既定のデバイスとして設定"), "有効化の手順に既定の外し方がありません。");
+
+    // 既定と既定の通信が別々のデバイスに分かれていて退避先がないとき
+    Assert(!none.Contains("別の方法"), "既定が1台なのに、まとめる案内が出ています。");
+    var splitText = SinkDeviceGuidance.Build(new[] { off }, "", split);
+    Assert(splitText.Contains("ヘッドホン") && splitText.Contains("オーディオIF") && splitText.Contains("既定の通信デバイスとして設定"),
+        "既定が分かれているときの案内が不正です。");
+    Assert(SinkDeviceGuidance.Build(new[] { on }, "", split) == string.Empty, "有効な退避先があるのに既定の案内が出ています。");
+
+    // 選んでいたデバイスが既定になったときは、ほかに有効な退避先があっても案内する
+    Assert(SinkDeviceGuidance.Build(new[] { on }, "", split, "ID-COMM").Contains("「既定の通信デバイスとして設定」を選ぶ"),
+        "既定の通信になったデバイスの外し方が出ていません。");
+    Assert(SinkDeviceGuidance.Build(new[] { on }, "", one, "id-main").Contains("「既定のデバイス」と「既定の通信デバイス」"),
+        "既定になったデバイスの外し方が出ていません。");
 });
 
 // 16. 無効デバイス選択時の配信開始ガード（実在ウィンドウを渡さないため、ガードが効かなくても配信は始まらない）

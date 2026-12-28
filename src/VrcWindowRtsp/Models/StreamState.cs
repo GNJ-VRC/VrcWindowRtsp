@@ -42,6 +42,15 @@ public sealed record AudioEndpointInfo(
 }
 
 /// <summary>
+/// 「既定」または「既定の通信」になっている再生デバイス情報（案内表示用）。
+/// </summary>
+public sealed record DefaultEndpointInfo(
+    string Id,
+    string FriendlyName,
+    bool IsDefault,
+    bool IsCommunications);
+
+/// <summary>
 /// 出力退避したプロセスの元のルーティング情報（復元用）。
 /// </summary>
 public sealed record RoutedProcessEntry(

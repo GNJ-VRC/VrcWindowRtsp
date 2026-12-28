@@ -72,6 +72,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private string _silenceWarningText = string.Empty;
     private string _sinkGuidanceText = string.Empty;
     private bool _isRefreshingSinks;
+    private string _turnedDefaultSinkId = string.Empty;
+    private IReadOnlyList<DefaultEndpointInfo> _defaultEndpoints = Array.Empty<DefaultEndpointInfo>();
     private readonly Action _launchSoundSettings;
     private double _audioLevelPercent;
     private string _streamMetricsText = string.Empty;
@@ -252,6 +254,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             var next = value ?? string.Empty;
             if (_settings.PreferredSinkDeviceId == next) return;
             _settings.PreferredSinkDeviceId = next;
+            _turnedDefaultSinkId = string.Empty;
             OnPropertyChanged();
             UpdateSinkGuidance();
             ScheduleSave();
@@ -548,6 +551,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             _isRefreshingSinks = false;
         }
 
+        _defaultEndpoints = ProcessAudioMuter.EnumerateDefaultEndpoints();
+        if (!string.IsNullOrEmpty(selected))
+        {
+            // 選んでいたデバイスが既定になって一覧から外れたら、既定の外し方を案内するために覚えておく
+            _turnedDefaultSinkId = _defaultEndpoints.Any(d => d.Id.Equals(selected, StringComparison.OrdinalIgnoreCase))
+                ? selected
+                : string.Empty;
+        }
+        else if (SinkDevices.Any(d => !d.IsDisabled && !string.IsNullOrEmpty(_turnedDefaultSinkId) &&
+                                      d.Id.Equals(_turnedDefaultSinkId, StringComparison.OrdinalIgnoreCase)))
+        {
+            // 既定から外れて使えるようになったら、元の選択へ戻す
+            _settings.PreferredSinkDeviceId = _turnedDefaultSinkId;
+            selected = _turnedDefaultSinkId;
+            _turnedDefaultSinkId = string.Empty;
+        }
+
         // 以前選んだデバイスが消えている場合は自動選択へ戻す
         if (!string.IsNullOrEmpty(selected) && !SinkDevices.Any(d => d.Id.Equals(selected, StringComparison.OrdinalIgnoreCase)))
         {
@@ -561,7 +581,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         // 先頭の「自動選択」は実デバイスではないため判定から外す
         var devices = SinkDevices.Where(d => !string.IsNullOrEmpty(d.Id)).ToList();
-        SinkGuidanceText = SinkDeviceGuidance.Build(devices, _settings.PreferredSinkDeviceId);
+        SinkGuidanceText = SinkDeviceGuidance.Build(
+            devices,
+            _settings.PreferredSinkDeviceId,
+            _defaultEndpoints,
+            _turnedDefaultSinkId);
     }
 
     private void RefreshSinkDevicesByUser()

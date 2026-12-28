@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Input;
@@ -68,6 +70,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private string _logText = string.Empty;
     private string _toolWarningText = string.Empty;
     private string _silenceWarningText = string.Empty;
+    private string _sinkGuidanceText = string.Empty;
+    private bool _isRefreshingSinks;
+    private string _turnedDefaultSinkId = string.Empty;
+    private IReadOnlyList<DefaultEndpointInfo> _defaultEndpoints = Array.Empty<DefaultEndpointInfo>();
+    private readonly Action _launchSoundSettings;
     private double _audioLevelPercent;
     private string _streamMetricsText = string.Empty;
     private WriteableBitmap? _previewBitmap;
@@ -99,9 +106,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public ICommand ToggleStreamCommand { get; }
     public ICommand CopyUrlCommand { get; }
     public ICommand ResetCropCommand { get; }
+    public ICommand RefreshSinkDevicesCommand { get; }
+    public ICommand OpenSoundSettingsCommand { get; }
 
-    public MainViewModel(SettingsStore settingsStore, StreamingOrchestrator orchestrator)
+    /// <param name="launchSoundSettings">サウンド設定を開く処理（テスト用の差し替え口。省略時は mmsys.cpl を開く）。</param>
+    public MainViewModel(
+        SettingsStore settingsStore,
+        StreamingOrchestrator orchestrator,
+        Action? launchSoundSettings = null)
     {
+        _launchSoundSettings = launchSoundSettings ?? LaunchSoundSettings;
         _settingsStore = settingsStore;
         _orchestrator = orchestrator;
         _dispatcher = WpfApp.Current.Dispatcher;
@@ -132,6 +146,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         ToggleStreamCommand = new RelayCommand(() => _ = ToggleStreamingAsync(), () => CanToggleStream);
         CopyUrlCommand = new RelayCommand(CopyRtspUrl);
         ResetCropCommand = new RelayCommand(ResetCrop);
+        RefreshSinkDevicesCommand = new RelayCommand(RefreshSinkDevicesByUser);
+        OpenSoundSettingsCommand = new RelayCommand(OpenSoundSettings);
 
         CheckExternalTools();
         RefreshWindows();
@@ -228,14 +244,26 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public string SelectedSinkDeviceId
     {
-        get => _settings.PreferredSinkDeviceId ?? string.Empty;
+        // 一覧の作り直し中は一旦「自動選択」を返し、完了後の通知で ComboBox に本来の選択を表示し直させる
+        get => _isRefreshingSinks ? string.Empty : _settings.PreferredSinkDeviceId ?? string.Empty;
         set
         {
+            // 一覧の作り直し中に ComboBox から届く null で、選択を消さない
+            if (_isRefreshingSinks) return;
+
             var next = value ?? string.Empty;
             if (_settings.PreferredSinkDeviceId == next) return;
             _settings.PreferredSinkDeviceId = next;
+            _turnedDefaultSinkId = string.Empty;
             OnPropertyChanged();
+            UpdateSinkGuidance();
             ScheduleSave();
+
+            // 利用者が無効デバイスを選んだときだけ、有効化できる画面を開く（設定の復元や一覧更新ではここへ来ない）
+            if (SinkDeviceGuidance.FindDisabledSelection(SinkDevices, next) != null)
+            {
+                OpenSoundSettings();
+            }
         }
     }
 
@@ -434,6 +462,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public bool HasSilenceWarning => !string.IsNullOrEmpty(_silenceWarningText);
 
+    /// <summary>退避先デバイスの選び方・有効化方法の案内（不要なときは空文字）。</summary>
+    public string SinkGuidanceText
+    {
+        get => _sinkGuidanceText;
+        private set
+        {
+            _sinkGuidanceText = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(HasSinkGuidance));
+        }
+    }
+
+    public bool HasSinkGuidance => !string.IsNullOrEmpty(_sinkGuidanceText);
+
     public double AudioLevelPercent
     {
         get => _audioLevelPercent;
@@ -490,11 +532,40 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private void RefreshSinkDevices()
     {
         var selected = _settings.PreferredSinkDeviceId ?? string.Empty;
-        SinkDevices.Clear();
-        SinkDevices.Add(new AudioEndpointInfo(string.Empty, "自動選択（推奨：非既定デバイスへ退避）", true));
-        foreach (var dev in ProcessAudioMuter.EnumerateSinkCandidates())
+        _isRefreshingSinks = true;
+        try
         {
-            SinkDevices.Add(dev);
+            SinkDevices.Clear();
+            SinkDevices.Add(new AudioEndpointInfo(string.Empty, "自動選択（推奨：非既定デバイスへ退避）", true));
+            // 有効な退避先が1件もないときだけ、有効化の候補として無効デバイスを並べる
+            foreach (var dev in SinkDeviceGuidance.SelectVisibleDevices(
+                         ProcessAudioMuter.EnumerateSinkCandidates(),
+                         ProcessAudioMuter.EnumerateDisabledSinks()))
+            {
+                SinkDevices.Add(dev);
+            }
+            OnPropertyChanged(nameof(SelectedSinkDeviceId));
+        }
+        finally
+        {
+            _isRefreshingSinks = false;
+        }
+
+        _defaultEndpoints = ProcessAudioMuter.EnumerateDefaultEndpoints();
+        if (!string.IsNullOrEmpty(selected))
+        {
+            // 選んでいたデバイスが既定になって一覧から外れたら、既定の外し方を案内するために覚えておく
+            _turnedDefaultSinkId = _defaultEndpoints.Any(d => d.Id.Equals(selected, StringComparison.OrdinalIgnoreCase))
+                ? selected
+                : string.Empty;
+        }
+        else if (SinkDevices.Any(d => !d.IsDisabled && !string.IsNullOrEmpty(_turnedDefaultSinkId) &&
+                                      d.Id.Equals(_turnedDefaultSinkId, StringComparison.OrdinalIgnoreCase)))
+        {
+            // 既定から外れて使えるようになったら、元の選択へ戻す
+            _settings.PreferredSinkDeviceId = _turnedDefaultSinkId;
+            selected = _turnedDefaultSinkId;
+            _turnedDefaultSinkId = string.Empty;
         }
 
         // 以前選んだデバイスが消えている場合は自動選択へ戻す
@@ -503,6 +574,53 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             _settings.PreferredSinkDeviceId = string.Empty;
         }
         OnPropertyChanged(nameof(SelectedSinkDeviceId));
+        UpdateSinkGuidance();
+    }
+
+    private void UpdateSinkGuidance()
+    {
+        // 先頭の「自動選択」は実デバイスではないため判定から外す
+        var devices = SinkDevices.Where(d => !string.IsNullOrEmpty(d.Id)).ToList();
+        SinkGuidanceText = SinkDeviceGuidance.Build(
+            devices,
+            _settings.PreferredSinkDeviceId,
+            _defaultEndpoints,
+            _turnedDefaultSinkId);
+    }
+
+    private void RefreshSinkDevicesByUser()
+    {
+        RefreshSinkDevices();
+        var disabled = SinkDevices.Count(d => d.IsDisabled);
+        var active = SinkDevices.Count(d => !string.IsNullOrEmpty(d.Id)) - disabled;
+        AppendLog(active > 0
+            ? $"退避先デバイスの一覧を更新しました（使える退避先 {active} 件）。"
+            : $"退避先デバイスの一覧を更新しました（使える退避先なし / 無効なデバイス {disabled} 件を表示）。");
+    }
+
+    /// <summary>
+    /// Windows のサウンド設定（mmsys.cpl）の「再生」タブを開く。設定の変更自体は利用者が行う。
+    /// </summary>
+    private void OpenSoundSettings()
+    {
+        try
+        {
+            _launchSoundSettings();
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"サウンド設定を開けませんでした: {ex.Message}（Win+R で mmsys.cpl を実行してください）");
+        }
+    }
+
+    private static void LaunchSoundSettings()
+    {
+        using var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "control.exe"),
+            Arguments = "mmsys.cpl,,0",
+            UseShellExecute = false
+        });
     }
 
     public async Task ToggleStreamingAsync()
@@ -527,6 +645,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             AppendLog("エラー: 対象ウィンドウが未選択です。");
             return;
         }
+
+        // 直前の有効化・無効化を画面にも反映してから開始する（無効デバイス選択時の中止は Orchestrator 側で行う）
+        RefreshSinkDevices();
 
         _settingsStore.Save(_settings);
         await _orchestrator.StartStreamingAsync(target, _settings, BuildTransformConfig()).ConfigureAwait(false);

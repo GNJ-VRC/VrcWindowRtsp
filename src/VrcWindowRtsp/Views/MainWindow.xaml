@@ -183,18 +183,46 @@
                             <CheckBox Content="配信中に対象アプリのローカル出力を無音化（配信音声は維持・停止時復元）"
                                       IsChecked="{Binding AutoMuteProcess}"
                                       Margin="0,0,0,6" />
-                            <DockPanel Margin="0,0,0,8" IsEnabled="{Binding IsSettingsEditable}">
+                            <DockPanel Margin="0,0,0,6" IsEnabled="{Binding IsSettingsEditable}">
                                 <TextBlock DockPanel.Dock="Left"
                                            Text="退避先デバイス"
                                            Style="{StaticResource MutedLabel}"
                                            VerticalAlignment="Center"
                                            Margin="0,0,8,0" />
                                 <ComboBox ItemsSource="{Binding SinkDevices}"
-                                          DisplayMemberPath="FriendlyName"
+                                          DisplayMemberPath="DisplayName"
                                           SelectedValuePath="Id"
                                           SelectedValue="{Binding SelectedSinkDeviceId}"
                                           Height="26" />
                             </DockPanel>
+                            <Border Visibility="{Binding HasSinkGuidance, Converter={StaticResource BoolToVis}}"
+                                    Background="#422B14"
+                                    BorderBrush="{StaticResource WarningBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="6"
+                                    Padding="10,6"
+                                    Margin="0,0,0,6">
+                                <TextBlock Text="{Binding SinkGuidanceText}"
+                                           Foreground="#FFD89B"
+                                           FontSize="11.5"
+                                           TextWrapping="Wrap" />
+                            </Border>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,8">
+                                <Button Content="サウンド設定を開く"
+                                        Style="{StaticResource DarkButton}"
+                                        Padding="10,4"
+                                        FontSize="11.5"
+                                        Margin="0,0,8,0"
+                                        ToolTip="Windows のサウンド設定（mmsys.cpl）の「再生」タブを開きます"
+                                        Command="{Binding OpenSoundSettingsCommand}" />
+                                <Button Content="一覧を更新"
+                                        Style="{StaticResource DarkButton}"
+                                        Padding="10,4"
+                                        FontSize="11.5"
+                                        ToolTip="退避先デバイスの一覧を読み直します"
+                                        Command="{Binding RefreshSinkDevicesCommand}"
+                                        IsEnabled="{Binding IsSettingsEditable}" />
+                            </StackPanel>
                             <CheckBox Content="ウィンドウ最小化時にシステムトレイへ常駐する"
                                       IsChecked="{Binding MinimizeToTray}"
                                       Margin="0,0,0,8" />

@@ -67,9 +67,71 @@ public sealed class ProcessAudioMuter : IDisposable
 
     /// <summary>
     /// 退避先候補となる非既定のアクティブ再生デバイス一覧を列挙する。
-    /// 仮想・補助スピーカー系デバイスを上位に並べる。
+    /// 仮想・補助スピーカー系デバイスを上位に並べる。実際の退避に使えるのはこの一覧のデバイスだけ。
     /// </summary>
     public static List<AudioEndpointInfo> EnumerateSinkCandidates()
+        => EnumerateNonDefaultEndpoints(WasapiInterop.DEVICE_STATE_ACTIVE);
+
+    /// <summary>
+    /// Windows 側で無効化されている再生デバイス一覧を列挙する。
+    /// 画面での表示・案内専用で、有効化されるまで退避先としては使用しない。
+    /// </summary>
+    public static List<AudioEndpointInfo> EnumerateDisabledSinks()
+        => EnumerateNonDefaultEndpoints(WasapiInterop.DEVICE_STATE_DISABLED);
+
+    /// <summary>
+    /// 「既定」「既定の通信」になっている再生デバイスを列挙する（案内表示専用。同じデバイスは1件にまとめる）。
+    /// </summary>
+    public static List<DefaultEndpointInfo> EnumerateDefaultEndpoints()
+    {
+        var results = new List<DefaultEndpointInfo>();
+        WasapiInterop.IMMDeviceEnumerator? enumerator = null;
+        try
+        {
+            enumerator = (WasapiInterop.IMMDeviceEnumerator)new WasapiInterop.MMDeviceEnumerator();
+            foreach (var role in new[] { WasapiInterop.ERoleConsole, WasapiInterop.ERoleMultimedia, WasapiInterop.ERoleCommunications })
+            {
+                WasapiInterop.IMMDevice? dev = null;
+                try
+                {
+                    if (enumerator.GetDefaultAudioEndpoint(WasapiInterop.ERender, role, out dev) < 0 || dev == null) continue;
+                    if (dev.GetId(out var id) < 0 || string.IsNullOrEmpty(id)) continue;
+
+                    var isComm = role == WasapiInterop.ERoleCommunications;
+                    var index = results.FindIndex(d => d.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+                    if (index < 0)
+                    {
+                        results.Add(new DefaultEndpointInfo(id, GetDeviceFriendlyName(dev) ?? id, !isComm, isComm));
+                    }
+                    else
+                    {
+                        var known = results[index];
+                        results[index] = known with
+                        {
+                            IsDefault = known.IsDefault || !isComm,
+                            IsCommunications = known.IsCommunications || isComm
+                        };
+                    }
+                }
+                finally
+                {
+                    if (dev != null) try { Marshal.ReleaseComObject(dev); } catch { }
+                }
+            }
+        }
+        catch
+        {
+            // 案内用のため、取得できた分だけ返す
+        }
+        finally
+        {
+            if (enumerator != null) try { Marshal.ReleaseComObject(enumerator); } catch { }
+        }
+
+        return results;
+    }
+
+    private static List<AudioEndpointInfo> EnumerateNonDefaultEndpoints(uint deviceState)
     {
         var results = new List<AudioEndpointInfo>();
         WasapiInterop.IMMDeviceEnumerator? enumerator = null;
@@ -100,7 +162,7 @@ public sealed class ProcessAudioMuter : IDisposable
                 }
             }
 
-            if (enumerator.EnumAudioEndpoints(WasapiInterop.ERender, WasapiInterop.DEVICE_STATE_ACTIVE, out devices) < 0 ||
+            if (enumerator.EnumAudioEndpoints(WasapiInterop.ERender, deviceState, out devices) < 0 ||
                 devices == null)
             {
                 return results;
@@ -119,7 +181,11 @@ public sealed class ProcessAudioMuter : IDisposable
 
                     var friendly = GetDeviceFriendlyName(dev) ?? id;
                     var isVirtual = VirtualSinkKeywords.Any(k => friendly.Contains(k, StringComparison.OrdinalIgnoreCase));
-                    results.Add(new AudioEndpointInfo(id, friendly, isVirtual));
+                    results.Add(new AudioEndpointInfo(
+                        id,
+                        friendly,
+                        isVirtual,
+                        IsDisabled: deviceState == WasapiInterop.DEVICE_STATE_DISABLED));
                 }
                 finally
                 {

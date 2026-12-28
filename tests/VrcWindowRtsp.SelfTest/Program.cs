@@ -525,5 +525,102 @@ RunTest("出力退避方式 (退避先ミュート状態でのProcess Loopback�
     }
 });
 
+// 14. 無効デバイスの列挙・表示（有効な退避先候補には混ざらないこと）
+RunTest("退避先デバイス 無効デバイスの列挙・表示", () =>
+{
+    var active = ProcessAudioMuter.EnumerateSinkCandidates();
+    var disabled = ProcessAudioMuter.EnumerateDisabledSinks();
+    Console.WriteLine($"       有効な退避先: {active.Count} 件 / 無効な再生デバイス: {disabled.Count} 件");
+    foreach (var d in disabled.Take(5))
+    {
+        Console.WriteLine($"       - {d.DisplayName}");
+    }
+
+    Assert(active.All(d => !d.IsDisabled), "有効な退避先候補に無効デバイスが混入しています。");
+    Assert(disabled.All(d => d.IsDisabled && d.DisplayName == $"（無効）{d.FriendlyName}"), "無効デバイスの表示名が不正です。");
+    Assert(!active.Select(d => d.Id).Intersect(disabled.Select(d => d.Id), StringComparer.OrdinalIgnoreCase).Any(),
+        "同じデバイスが有効・無効の両方に含まれています。");
+});
+
+// 15. 退避先の案内文判定
+RunTest("退避先デバイス 案内表示の判定", () =>
+{
+    var on = new AudioEndpointInfo("id-on", "有効スピーカー", false);
+    var off = new AudioEndpointInfo("id-off", "モニター", false, IsDisabled: true);
+    var one = new[] { new DefaultEndpointInfo("id-main", "ヘッドホン", true, true) };
+    var split = new[]
+    {
+        new DefaultEndpointInfo("id-main", "ヘッドホン", true, false),
+        new DefaultEndpointInfo("id-comm", "オーディオIF", false, true)
+    };
+
+    Assert(SinkDeviceGuidance.SelectVisibleDevices(new[] { on }, new[] { off }).SequenceEqual(new[] { on }),
+        "有効な退避先があるのに無効デバイスが一覧に出ています。");
+    Assert(SinkDeviceGuidance.SelectVisibleDevices(Array.Empty<AudioEndpointInfo>(), new[] { off }).SequenceEqual(new[] { off }),
+        "有効な退避先0件のときに無効デバイスが一覧に出ていません。");
+
+    Assert(SinkDeviceGuidance.Build(new[] { on, off }, "", one) == string.Empty, "有効な退避先があるのに案内が出ています。");
+    Assert(SinkDeviceGuidance.Build(new[] { on, off }, "id-on", one) == string.Empty, "有効デバイス選択時に案内が出ています。");
+
+    var none = SinkDeviceGuidance.Build(new[] { off }, "", one);
+    Assert(none.Contains("既定・既定の通信デバイスは") && none.Contains("（無効）"), "有効な退避先0件の案内が出ていません。");
+    Assert(SinkDeviceGuidance.Build(Array.Empty<AudioEndpointInfo>(), null, one).Contains("サウンド設定を開く"), "デバイス0件の案内が出ていません。");
+
+    var selected = SinkDeviceGuidance.Build(new[] { on, off }, "ID-OFF", one);
+    Assert(selected.Contains("「モニター」") && selected.Contains("無効なデバイスの表示") && selected.Contains("「有効」を押す") && selected.Contains("一覧を更新"), "無効デバイス選択時の案内が不正です。");
+    Assert(selected.Contains("既定のデバイスとして設定"), "有効化の手順に既定の外し方がありません。");
+
+    // 既定と既定の通信が別々のデバイスに分かれていて退避先がないとき
+    Assert(!none.Contains("別の方法"), "既定が1台なのに、まとめる案内が出ています。");
+    var splitText = SinkDeviceGuidance.Build(new[] { off }, "", split);
+    Assert(splitText.Contains("ヘッドホン") && splitText.Contains("オーディオIF") && splitText.Contains("既定の通信デバイスとして設定"),
+        "既定が分かれているときの案内が不正です。");
+    Assert(SinkDeviceGuidance.Build(new[] { on }, "", split) == string.Empty, "有効な退避先があるのに既定の案内が出ています。");
+
+    // 選んでいたデバイスが既定になったときは、ほかに有効な退避先があっても案内する
+    Assert(SinkDeviceGuidance.Build(new[] { on }, "", split, "ID-COMM").Contains("「既定の通信デバイスとして設定」を選ぶ"),
+        "既定の通信になったデバイスの外し方が出ていません。");
+    Assert(SinkDeviceGuidance.Build(new[] { on }, "", one, "id-main").Contains("「既定のデバイス」と「既定の通信デバイス」"),
+        "既定になったデバイスの外し方が出ていません。");
+});
+
+// 16. 無効デバイス選択時の配信開始ガード（実在ウィンドウを渡さないため、ガードが効かなくても配信は始まらない）
+RunTest("退避先デバイス 無効デバイス選択時の配信開始ガード", () =>
+{
+    var disabled = ProcessAudioMuter.EnumerateDisabledSinks();
+    if (disabled.Count == 0)
+    {
+        Console.WriteLine("       [SKIP] 無効化された再生デバイスがないためスキップ");
+        return;
+    }
+
+    var tmpDir = Path.Combine(Path.GetTempPath(), $"vrc_rtsp_test_{Guid.NewGuid():N}");
+    try
+    {
+        var store = new SettingsStore(tmpDir);
+        using var muter = new ProcessAudioMuter(store);
+        using var orchestrator = new StreamingOrchestrator(store, muter);
+        var lastMessage = string.Empty;
+        orchestrator.StatusChanged += (_, message) => lastMessage = message;
+
+        var transform = new VideoTransformConfig(0, 0, 0, 0, 0, 0, 0, 0, true, 1280, 720, true);
+        var settings = new AppSettings { AutoMuteProcess = true, PreferredSinkDeviceId = disabled[0].Id };
+
+        orchestrator.StartStreamingAsync(new WindowInfo(), settings, transform).GetAwaiter().GetResult();
+        Assert(orchestrator.Status == StreamStatus.Error, $"配信開始が中止されていません: {orchestrator.Status}");
+        Assert(lastMessage == SinkDeviceGuidance.BuildStartBlockedMessage(disabled[0]), $"有効化の案内になっていません: {lastMessage}");
+        Assert(!muter.IsRoutingActive && !File.Exists(store.RouteGuardPath), "中止時に出力退避が始まっています。");
+
+        // 無音化OFFでは退避先を使わないため、ガード対象外（後段のウィンドウ確認まで進む）
+        settings.AutoMuteProcess = false;
+        orchestrator.StartStreamingAsync(new WindowInfo(), settings, transform).GetAwaiter().GetResult();
+        Assert(lastMessage.Contains("ウィンドウが見つかりません"), $"無音化OFFでもガードされています: {lastMessage}");
+    }
+    finally
+    {
+        if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true);
+    }
+});
+
 Console.WriteLine($"=== 結果: PASS={passed}, FAIL={failed} ===");
 return failed == 0 ? 0 : 1;

@@ -167,6 +167,18 @@ public sealed class StreamingOrchestrator : IDisposable
 
                 SetStatus(StreamStatus.Starting, "配信を準備中...");
 
+                // 無効化されたデバイスが退避先に選ばれたままなら、別デバイスへ黙って切り替えず有効化を案内して中止する
+                if (settings.AutoMuteProcess)
+                {
+                    var disabledSink = SinkDeviceGuidance.FindDisabledSelection(
+                        ProcessAudioMuter.EnumerateDisabledSinks(),
+                        settings.PreferredSinkDeviceId);
+                    if (disabledSink != null)
+                    {
+                        throw new InvalidOperationException(SinkDeviceGuidance.BuildStartBlockedMessage(disabledSink));
+                    }
+                }
+
                 if (!Win32Native.IsWindow(target.Handle))
                 {
                     throw new InvalidOperationException("選択されたウィンドウが見つかりません。一覧を更新してください。");

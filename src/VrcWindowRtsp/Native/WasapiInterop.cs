@@ -32,6 +32,7 @@ public static class WasapiInterop
     public const int ERoleMultimedia = 1;
     public const int ERoleCommunications = 2;
     public const uint DEVICE_STATE_ACTIVE = 0x00000001;
+    public const uint DEVICE_STATE_DISABLED = 0x00000002;
 
     public static readonly Guid IID_IAudioClient = new("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
     public static readonly Guid IID_IAudioCaptureClient = new("C8ADBD64-E71E-48a0-A4DE-185C395CD317");

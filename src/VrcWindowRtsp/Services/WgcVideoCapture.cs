@@ -27,6 +27,7 @@ public readonly record struct VideoTransformConfig(
 /// <summary>
 /// Windows Graphics Capture (WGC) と Direct3D 11 を用いて指定ウィンドウをキャプチャし、
 /// クロップおよびアスペクト比維持の16:9黒帯パディングを施したBGRAフレームを生成する。
+/// 元画面（クロップ前）プレビュー通知にも対応する。
 /// </summary>
 public sealed class WgcVideoCapture : IDisposable
 {
@@ -51,19 +52,33 @@ public sealed class WgcVideoCapture : IDisposable
     private int _latestWidth;
     private int _latestHeight;
     private long _frameCount;
-    private long _lastPreviewTicks;
+    private long _lastOutputPreviewTicks;
+    private long _lastRawPreviewTicks;
+    private volatile bool _rawPreviewEnabled;
     private volatile bool _running;
     private bool _disposed;
 
     public int SourceWidth { get; private set; }
     public int SourceHeight { get; private set; }
+    public int BaseWidth { get; private set; }
+    public int BaseHeight { get; private set; }
     public long CapturedFrameCount => Interlocked.Read(ref _frameCount);
+
+    /// <summary>true のとき、クロップ前の元画面フレームを RawPreviewFrameReady で通知する。</summary>
+    public bool RawPreviewEnabled
+    {
+        get => _rawPreviewEnabled;
+        set => _rawPreviewEnabled = value;
+    }
 
     /// <summary>対象ウィンドウが閉じられたときに発火。</summary>
     public event Action? TargetClosed;
 
-    /// <summary>プレビュー表示用コールバック（BGRAバイト配列・幅・高さ）。最大約15fpsにスロットルされる。</summary>
+    /// <summary>出力プレビュー用コールバック（クロップ & 16:9整形後 BGRA）。最大約15fps。</summary>
     public event Action<byte[], int, int>? PreviewFrameReady;
+
+    /// <summary>元画面プレビュー用コールバック（タイトルバー除外後・クロップ前 BGRA）。最大約15fps。</summary>
+    public event Action<byte[], int, int>? RawPreviewFrameReady;
 
     public WgcVideoCapture(IntPtr hwnd, VideoTransformConfig config)
     {
@@ -233,22 +248,32 @@ public sealed class WgcVideoCapture : IDisposable
                 outH = _latestHeight;
             }
 
-            // クロップ範囲をテクスチャ実サイズ内に安全にクランプ
+            // まずタイトルバー除外後の元フレーム領域（base）を算出
             var srcW = (int)Math.Min(texDesc.Width, (uint)contentSize.Width);
             var srcH = (int)Math.Min(texDesc.Height, (uint)contentSize.Height);
+            var tbLeft = cfg.ExcludeTitleBar ? cfg.TitleBarOffsetLeft : 0;
+            var tbTop = cfg.ExcludeTitleBar ? cfg.TitleBarOffsetTop : 0;
+            var tbRight = cfg.ExcludeTitleBar ? cfg.TitleBarOffsetRight : 0;
+            var tbBottom = cfg.ExcludeTitleBar ? cfg.TitleBarOffsetBottom : 0;
 
-            var effLeft = cfg.CropLeft + (cfg.ExcludeTitleBar ? cfg.TitleBarOffsetLeft : 0);
-            var effTop = cfg.CropTop + (cfg.ExcludeTitleBar ? cfg.TitleBarOffsetTop : 0);
-            var effRight = cfg.CropRight + (cfg.ExcludeTitleBar ? cfg.TitleBarOffsetRight : 0);
-            var effBottom = cfg.CropBottom + (cfg.ExcludeTitleBar ? cfg.TitleBarOffsetBottom : 0);
+            var (baseX, baseY, baseW, baseH) = ClampCropRect(srcW, srcH, tbLeft, tbTop, tbRight, tbBottom);
+            BaseWidth = baseW;
+            BaseHeight = baseH;
 
-            var (cropX, cropY, cropW, cropH) = ClampCropRect(srcW, srcH, effLeft, effTop, effRight, effBottom);
+            // base 内のユーザー指定クロップ領域（常に偶数幅・偶数高）
+            var (relX, relY, cropW, cropH) = ClampCropRect(baseW, baseH, cfg.CropLeft, cfg.CropTop, cfg.CropRight, cfg.CropBottom);
+
+            var needFullBase = _rawPreviewEnabled;
+            var copyX = needFullBase ? baseX : baseX + relX;
+            var copyY = needFullBase ? baseY : baseY + relY;
+            var copyW = needFullBase ? baseW : cropW;
+            var copyH = needFullBase ? baseH : cropH;
 
             lock (_d3dLock)
             {
                 if (_d3dDevice == IntPtr.Zero || _d3dContext == IntPtr.Zero || !_running) return;
 
-                if (_stagingTexture == IntPtr.Zero || _stagingWidth < (uint)cropW || _stagingHeight < (uint)cropH)
+                if (_stagingTexture == IntPtr.Zero || _stagingWidth < (uint)copyW || _stagingHeight < (uint)copyH)
                 {
                     if (_stagingTexture != IntPtr.Zero)
                     {
@@ -256,18 +281,18 @@ public sealed class WgcVideoCapture : IDisposable
                         _stagingTexture = IntPtr.Zero;
                     }
 
-                    _stagingWidth = (uint)cropW;
-                    _stagingHeight = (uint)cropH;
+                    _stagingWidth = (uint)copyW;
+                    _stagingHeight = (uint)copyH;
                     _stagingTexture = WgcInterop.CreateStagingTexture(_d3dDevice, _stagingWidth, _stagingHeight);
                 }
 
                 var box = new WgcInterop.D3D11_BOX
                 {
-                    left = (uint)cropX,
-                    top = (uint)cropY,
+                    left = (uint)copyX,
+                    top = (uint)copyY,
                     front = 0,
-                    right = (uint)(cropX + cropW),
-                    bottom = (uint)(cropY + cropH),
+                    right = (uint)(copyX + copyW),
+                    bottom = (uint)(copyY + copyH),
                     back = 1
                 };
 
@@ -276,8 +301,23 @@ public sealed class WgcVideoCapture : IDisposable
                 var hr = WgcInterop.MapRead(_d3dContext, _stagingTexture, out var mapped);
                 if (hr < 0 || mapped.pData == IntPtr.Zero) return;
 
+                byte[]? rawPreviewCopy = null;
+                byte[]? outputPreviewCopy = null;
+
                 try
                 {
+                    var now = Environment.TickCount64;
+                    var rowPitch = (int)mapped.RowPitch;
+
+                    // 1. 元画面（枠編集モード）プレビュー用コピー（最大15fps）
+                    if (needFullBase && _rawPreviewEnabled && RawPreviewFrameReady != null &&
+                        now - Interlocked.Read(ref _lastRawPreviewTicks) >= 66)
+                    {
+                        Interlocked.Exchange(ref _lastRawPreviewTicks, now);
+                        rawPreviewCopy = CopyCompactBgra(mapped.pData, rowPitch, baseW, baseH);
+                    }
+
+                    // 2. 配信・出力プレビュー用（クロップ + 16:9黒帯整形）
                     byte[] dstBuffer;
                     lock (_frameLock)
                     {
@@ -290,9 +330,15 @@ public sealed class WgcVideoCapture : IDisposable
 
                     unsafe
                     {
+                        var srcPtr = (byte*)mapped.pData;
+                        if (needFullBase)
+                        {
+                            srcPtr += relY * rowPitch + relX * 4;
+                        }
+
                         CropAndLetterboxBgra(
-                            (byte*)mapped.pData,
-                            (int)mapped.RowPitch,
+                            srcPtr,
+                            rowPitch,
                             cropW,
                             cropH,
                             dstBuffer,
@@ -300,7 +346,6 @@ public sealed class WgcVideoCapture : IDisposable
                             outH);
                     }
 
-                    byte[]? previewCopy = null;
                     lock (_frameLock)
                     {
                         if (_latestWidth == outW && _latestHeight == outH && _latestFrame.Length == dstBuffer.Length)
@@ -308,29 +353,30 @@ public sealed class WgcVideoCapture : IDisposable
                             (_latestFrame, _workFrame) = (_workFrame, _latestFrame);
                             Interlocked.Increment(ref _frameCount);
 
-                            // プレビューは最大15fpsに間引いてUI負荷を抑える
-                            var handler = PreviewFrameReady;
-                            if (handler != null)
+                            // 出力プレビューは最大15fpsに間引いてUI負荷を抑える
+                            if (PreviewFrameReady != null && !_rawPreviewEnabled &&
+                                now - Interlocked.Read(ref _lastOutputPreviewTicks) >= 66)
                             {
-                                var now = Environment.TickCount64;
-                                if (now - Interlocked.Read(ref _lastPreviewTicks) >= 66)
-                                {
-                                    Interlocked.Exchange(ref _lastPreviewTicks, now);
-                                    previewCopy = new byte[_latestFrame.Length];
-                                    Buffer.BlockCopy(_latestFrame, 0, previewCopy, 0, _latestFrame.Length);
-                                }
+                                Interlocked.Exchange(ref _lastOutputPreviewTicks, now);
+                                outputPreviewCopy = new byte[_latestFrame.Length];
+                                Buffer.BlockCopy(_latestFrame, 0, outputPreviewCopy, 0, _latestFrame.Length);
                             }
                         }
-                    }
-
-                    if (previewCopy != null)
-                    {
-                        PreviewFrameReady?.Invoke(previewCopy, outW, outH);
                     }
                 }
                 finally
                 {
                     WgcInterop.Unmap(_d3dContext, _stagingTexture);
+                }
+
+                // D3Dロック外でUI通知
+                if (rawPreviewCopy != null)
+                {
+                    RawPreviewFrameReady?.Invoke(rawPreviewCopy, baseW, baseH);
+                }
+                if (outputPreviewCopy != null)
+                {
+                    PreviewFrameReady?.Invoke(outputPreviewCopy, outW, outH);
                 }
             }
         }
@@ -345,8 +391,19 @@ public sealed class WgcVideoCapture : IDisposable
         }
     }
 
+    private static byte[] CopyCompactBgra(IntPtr srcPtr, int rowPitch, int width, int height)
+    {
+        var dstStride = width * 4;
+        var dst = new byte[dstStride * height];
+        for (var y = 0; y < height; y++)
+        {
+            Marshal.Copy(srcPtr + y * rowPitch, dst, y * dstStride, dstStride);
+        }
+        return dst;
+    }
+
     /// <summary>
-    /// クロップ量をソースサイズ内に安全にクランプし、有効な矩形を返す。
+    /// クロップ量をソースサイズ内に安全にクランプし、常に偶数幅・偶数高の有効矩形を返す（H.264 yuv420p互換）。
     /// </summary>
     public static (int X, int Y, int Width, int Height) ClampCropRect(
         int sourceWidth,
@@ -356,17 +413,8 @@ public sealed class WgcVideoCapture : IDisposable
         int right,
         int bottom)
     {
-        var safeW = Math.Max(2, sourceWidth);
-        var safeH = Math.Max(2, sourceHeight);
-
-        var x = Math.Clamp(left, 0, safeW - 2);
-        var y = Math.Clamp(top, 0, safeH - 2);
-        var maxRight = Math.Max(0, safeW - x - 2);
-        var maxBottom = Math.Max(0, safeH - y - 2);
-        var r = Math.Clamp(right, 0, maxRight);
-        var b = Math.Clamp(bottom, 0, maxBottom);
-
-        return (x, y, safeW - x - r, safeH - y - b);
+        var rect = CropGeometry.EdgesToRect(left, top, right, bottom, sourceWidth, sourceHeight, minSize: 2);
+        return (rect.X, rect.Y, rect.Width, rect.Height);
     }
 
     /// <summary>

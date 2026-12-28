@@ -622,5 +622,77 @@ RunTest("退避先デバイス 無効デバイス選択時の配信開始ガー�
     }
 });
 
+// 17. CropGeometry 座標変換・DPI非依存往復検証
+RunTest("CropGeometry Uniform 座標変換・DPIシミュレーション往復精度", () =>
+{
+    // 論理コンテナサイズ（100% / 125% / 150% 相当の異なるDIPサイズ）
+    var cases = new[]
+    {
+        (ContainerW: 640.0, ContainerH: 480.0, SrcW: 1920, SrcH: 1080),
+        (ContainerW: 512.0, ContainerH: 384.0, SrcW: 1920, SrcH: 1080), // 125% DPI 相当
+        (ContainerW: 426.67, ContainerH: 320.0, SrcW: 1920, SrcH: 1080), // 150% DPI 相当
+        (ContainerW: 700.0, ContainerH: 300.0, SrcW: 1280, SrcH: 1024)  // 左右余白（ピラーボックス）
+    };
+
+    foreach (var c in cases)
+    {
+        var vp = CropGeometry.ComputeUniformViewport(c.ContainerW, c.ContainerH, c.SrcW, c.SrcH);
+        Assert(vp.IsValid, "Viewport が無効です。");
+
+        var original = new CropRectPx(200, 120, 1280, 720);
+        if (original.X + original.Width > c.SrcW || original.Y + original.Height > c.SrcH)
+        {
+            original = CropGeometry.NormalizeRect(100, 80, 800, 600, c.SrcW, c.SrcH);
+        }
+
+        var dipRect = CropGeometry.SourceRectToDip(original, vp);
+        var (px0, py0) = CropGeometry.DipToSourcePixel(dipRect.Left, dipRect.Top, vp, c.SrcW, c.SrcH);
+        var (px1, py1) = CropGeometry.DipToSourcePixel(dipRect.Right, dipRect.Bottom, vp, c.SrcW, c.SrcH);
+
+        Assert(Math.Abs(px0 - original.X) < 0.01 && Math.Abs(py0 - original.Y) < 0.01,
+            $"左上座標の往復誤差が大きいです: ({px0},{py0}) != ({original.X},{original.Y})");
+        Assert(Math.Abs((px1 - px0) - original.Width) < 0.01 && Math.Abs((py1 - py0) - original.Height) < 0.01,
+            $"サイズの往復誤差が大きいです: ({px1 - px0}x{py1 - py0}) != ({original.Width}x{original.Height})");
+
+        // 余白領域クリックが境界内 [0..SrcW, 0..SrcH] にクランプされること
+        var (cl0, ct0) = CropGeometry.DipToSourcePixel(-50, -50, vp, c.SrcW, c.SrcH);
+        var (cl1, ct1) = CropGeometry.DipToSourcePixel(c.ContainerW + 50, c.ContainerH + 50, vp, c.SrcW, c.SrcH);
+        Assert(cl0 == 0 && ct0 == 0 && cl1 == c.SrcW && ct1 == c.SrcH, "余白座標の境界クランプが不正です。");
+    }
+});
+
+// 18. CropGeometry 最小サイズ(64x64)・偶数丸め・境界クランプ検証
+RunTest("CropGeometry 最小サイズ・偶数丸め・境界クランプ", () =>
+{
+    var small = CropGeometry.NormalizeRect(100, 100, 15, 23, 1920, 1080);
+    Assert(small.Width == 64 && small.Height == 64, $"最小サイズが 64x64 ではありません: {small}");
+
+    // 逆方向ドラッグ（負の幅・高さ）かつ奇数サイズ
+    var rev = CropGeometry.NormalizeRect(500, 400, -301, -203, 1920, 1080);
+    Assert((rev.Width & 1) == 0 && (rev.Height & 1) == 0, $"偶数ピクセルに丸められていません: {rev}");
+    Assert(rev.X >= 0 && rev.Y >= 0 && rev.X + rev.Width <= 1920 && rev.Y + rev.Height <= 1080, $"境界外: {rev}");
+});
+
+// 19. WgcVideoCapture.ClampCropRect の任意奇数入力に対する偶数幅・偶数高保証検証
+RunTest("WgcVideoCapture.ClampCropRect 偶数ピクセル保証", () =>
+{
+    var oddCases = new[]
+    {
+        (1920, 1080, 1, 3, 5, 7),
+        (1919, 1079, 0, 0, 0, 0),
+        (1280, 720, 101, 51, 99, 49),
+        (800, 600, 799, 599, 0, 0)
+    };
+
+    foreach (var (sw, sh, l, t, r, b) in oddCases)
+    {
+        var (x, y, w, h) = WgcVideoCapture.ClampCropRect(sw, sh, l, t, r, b);
+        Assert(w >= 2 && h >= 2 && (w & 1) == 0 && (h & 1) == 0,
+            $"偶数幅・偶数高になっていません: ({sw}x{sh}, {l},{t},{r},{b}) -> ({x},{y},{w},{h})");
+        Assert(x >= 0 && y >= 0 && x + w <= sw && y + h <= sh,
+            $"境界外になっています: ({x},{y},{w},{h}) / {sw}x{sh}");
+    }
+});
+
 Console.WriteLine($"=== 結果: PASS={passed}, FAIL={failed} ===");
 return failed == 0 ? 0 : 1;

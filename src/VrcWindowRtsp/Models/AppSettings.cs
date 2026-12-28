@@ -32,6 +32,7 @@ public sealed class AppSettings
     public string StreamPath { get; set; } = "live";
 
     public bool EnableLivePreview { get; set; } = true;
+    public bool PreviewEditMode { get; set; } = true;
     public bool MinimizeToTray { get; set; } = true;
 
     public string LastProcessName { get; set; } = string.Empty;

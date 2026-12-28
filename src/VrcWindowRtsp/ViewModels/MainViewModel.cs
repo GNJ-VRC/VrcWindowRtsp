@@ -80,6 +80,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private WriteableBitmap? _previewBitmap;
     private int _previewBitmapW;
     private int _previewBitmapH;
+    private WriteableBitmap? _rawPreviewBitmap;
+    private int _rawPreviewBitmapW;
+    private int _rawPreviewBitmapH;
+    private int _sourceFrameWidth;
+    private int _sourceFrameHeight;
     private bool _disposed;
 
     public ObservableCollection<WindowInfo> Windows { get; } = new();
@@ -108,6 +113,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public ICommand ResetCropCommand { get; }
     public ICommand RefreshSinkDevicesCommand { get; }
     public ICommand OpenSoundSettingsCommand { get; }
+    public ICommand SetEditPreviewModeCommand { get; }
+    public ICommand SetOutputPreviewModeCommand { get; }
 
     /// <param name="launchSoundSettings">サウンド設定を開く処理（テスト用の差し替え口。省略時は mmsys.cpl を開く）。</param>
     public MainViewModel(
@@ -138,8 +145,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _meterTimer.Tick += OnMeterTick;
         _meterTimer.Start();
 
+        _orchestrator.RawPreviewEnabled = _settings.PreviewEditMode;
         _orchestrator.StatusChanged += OnOrchestratorStatusChanged;
         _orchestrator.PreviewFrameReady += OnPreviewFrameReady;
+        _orchestrator.RawPreviewFrameReady += OnRawPreviewFrameReady;
         _orchestrator.LogMessage += AppendLog;
 
         RefreshWindowsCommand = new RelayCommand(RefreshWindows);
@@ -148,6 +157,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         ResetCropCommand = new RelayCommand(ResetCrop);
         RefreshSinkDevicesCommand = new RelayCommand(RefreshSinkDevicesByUser);
         OpenSoundSettingsCommand = new RelayCommand(OpenSoundSettings);
+        SetEditPreviewModeCommand = new RelayCommand(() => IsEditPreviewMode = true);
+        SetOutputPreviewModeCommand = new RelayCommand(() => IsEditPreviewMode = false);
 
         CheckExternalTools();
         RefreshWindows();
@@ -161,9 +172,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         {
             if (Equals(_selectedWindow, value)) return;
             _selectedWindow = value;
+            _sourceFrameWidth = 0;
+            _sourceFrameHeight = 0;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(SourceFrameWidth));
+            OnPropertyChanged(nameof(SourceFrameHeight));
             OnPropertyChanged(nameof(MaxCropHorizontal));
             OnPropertyChanged(nameof(MaxCropVertical));
+            OnPropertyChanged(nameof(SelectedCropSizeText));
 
             if (value != null)
             {
@@ -203,8 +219,56 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         set { if (SetCrop(value, v => _settings.CropRight = v)) OnPropertyChanged(); }
     }
 
-    public int MaxCropHorizontal => Math.Max(400, (_selectedWindow?.Width ?? 1920) - 200);
-    public int MaxCropVertical => Math.Max(300, (_selectedWindow?.Height ?? 1080) - 160);
+    public int MaxCropHorizontal => Math.Max(400, SourceFrameWidth - 64);
+    public int MaxCropVertical => Math.Max(300, SourceFrameHeight - 64);
+
+    /// <summary>元画面（タイトルバー除外後）の実幅。未取得時はウィンドウ推定サイズ。</summary>
+    public int SourceFrameWidth => _sourceFrameWidth > 0
+        ? _sourceFrameWidth
+        : Math.Max(0, (_selectedWindow?.Width ?? 0) - (_settings.ExcludeTitleBar ? (_selectedWindow?.ClientLeftOffset ?? 0) + (_selectedWindow?.ClientRightOffset ?? 0) : 0));
+
+    /// <summary>元画面（タイトルバー除外後）の実高さ。未取得時はウィンドウ推定サイズ。</summary>
+    public int SourceFrameHeight => _sourceFrameHeight > 0
+        ? _sourceFrameHeight
+        : Math.Max(0, (_selectedWindow?.Height ?? 0) - (_settings.ExcludeTitleBar ? (_selectedWindow?.ClientTopOffset ?? 0) + (_selectedWindow?.ClientBottomOffset ?? 0) : 0));
+
+    public string SelectedCropSizeText
+    {
+        get
+        {
+            var sw = SourceFrameWidth;
+            var sh = SourceFrameHeight;
+            if (sw < 2 || sh < 2) return string.Empty;
+            var rect = CropGeometry.EdgesToRect(_settings.CropLeft, _settings.CropTop, _settings.CropRight, _settings.CropBottom, sw, sh, minSize: 2);
+            return $"切り抜き: {rect.Width} × {rect.Height} px（元サイズ: {sw} × {sh} px）";
+        }
+    }
+
+    public bool IsEditPreviewMode
+    {
+        get => _settings.PreviewEditMode;
+        set
+        {
+            if (_settings.PreviewEditMode == value) return;
+            _settings.PreviewEditMode = value;
+            _orchestrator.RawPreviewEnabled = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(IsOutputPreviewMode));
+            OnPropertyChanged(nameof(ActivePreviewBitmap));
+            OnPropertyChanged(nameof(ShowCropOverlay));
+            ScheduleSave();
+        }
+    }
+
+    public bool IsOutputPreviewMode
+    {
+        get => !_settings.PreviewEditMode;
+        set => IsEditPreviewMode = !value;
+    }
+
+    public bool ShowCropOverlay => IsEditPreviewMode && SourceFrameWidth >= 2 && SourceFrameHeight >= 2;
+
+    public WriteableBitmap? ActivePreviewBitmap => IsEditPreviewMode ? _rawPreviewBitmap : _previewBitmap;
 
     public bool ExcludeTitleBar
     {
@@ -213,7 +277,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         {
             if (_settings.ExcludeTitleBar == value) return;
             _settings.ExcludeTitleBar = value;
+            _sourceFrameWidth = 0;
+            _sourceFrameHeight = 0;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(SourceFrameWidth));
+            OnPropertyChanged(nameof(SourceFrameHeight));
+            OnPropertyChanged(nameof(SelectedCropSizeText));
+            OnPropertyChanged(nameof(ShowCropOverlay));
             ApplyTransformAndSave();
         }
     }
@@ -519,9 +589,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                    ?? list.FirstOrDefault();
 
         _selectedWindow = restore;
+        _sourceFrameWidth = 0;
+        _sourceFrameHeight = 0;
         OnPropertyChanged(nameof(SelectedWindow));
+        OnPropertyChanged(nameof(SourceFrameWidth));
+        OnPropertyChanged(nameof(SourceFrameHeight));
         OnPropertyChanged(nameof(MaxCropHorizontal));
         OnPropertyChanged(nameof(MaxCropVertical));
+        OnPropertyChanged(nameof(SelectedCropSizeText));
+        OnPropertyChanged(nameof(ShowCropOverlay));
 
         if (!IsStreaming)
         {
@@ -682,14 +758,35 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public void ResetCrop()
     {
-        _settings.CropTop = 0;
-        _settings.CropBottom = 0;
-        _settings.CropLeft = 0;
-        _settings.CropRight = 0;
-        OnPropertyChanged(nameof(CropTop));
-        OnPropertyChanged(nameof(CropBottom));
+        ApplyCropEdges(0, 0, 0, 0);
+    }
+
+    /// <summary>
+    /// オーバーレイのドラッグ操作・リセットから4辺のクロップ値を一括反映し、
+    /// スライダー・数値入力・配信キャプチャ・JSON設定をリアルタイム同期する。
+    /// </summary>
+    public void ApplyCropEdges(int left, int top, int right, int bottom)
+    {
+        var l = Math.Max(0, left);
+        var t = Math.Max(0, top);
+        var r = Math.Max(0, right);
+        var b = Math.Max(0, bottom);
+
+        if (_settings.CropLeft == l && _settings.CropTop == t && _settings.CropRight == r && _settings.CropBottom == b)
+        {
+            return;
+        }
+
+        _settings.CropLeft = l;
+        _settings.CropTop = t;
+        _settings.CropRight = r;
+        _settings.CropBottom = b;
+
         OnPropertyChanged(nameof(CropLeft));
+        OnPropertyChanged(nameof(CropTop));
         OnPropertyChanged(nameof(CropRight));
+        OnPropertyChanged(nameof(CropBottom));
+        OnPropertyChanged(nameof(SelectedCropSizeText));
         ApplyTransformAndSave();
     }
 
@@ -715,6 +812,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         var clamped = Math.Max(0, raw);
         assign(clamped);
+        OnPropertyChanged(nameof(SelectedCropSizeText));
         ApplyTransformAndSave();
         return true;
     }
@@ -780,6 +878,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 _previewBitmapW = width;
                 _previewBitmapH = height;
                 OnPropertyChanged(nameof(PreviewBitmap));
+                if (!IsEditPreviewMode) OnPropertyChanged(nameof(ActivePreviewBitmap));
             }
 
             try
@@ -789,6 +888,44 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             catch
             {
                 // 解像度切替直後の1フレーム不一致を無視
+            }
+        });
+    }
+
+    private void OnRawPreviewFrameReady(byte[] bgra, int width, int height)
+    {
+        _dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+        {
+            if (_disposed) return;
+
+            var sizeChanged = _sourceFrameWidth != width || _sourceFrameHeight != height;
+            if (sizeChanged)
+            {
+                _sourceFrameWidth = width;
+                _sourceFrameHeight = height;
+                OnPropertyChanged(nameof(SourceFrameWidth));
+                OnPropertyChanged(nameof(SourceFrameHeight));
+                OnPropertyChanged(nameof(MaxCropHorizontal));
+                OnPropertyChanged(nameof(MaxCropVertical));
+                OnPropertyChanged(nameof(SelectedCropSizeText));
+                OnPropertyChanged(nameof(ShowCropOverlay));
+            }
+
+            if (_rawPreviewBitmap == null || _rawPreviewBitmapW != width || _rawPreviewBitmapH != height)
+            {
+                _rawPreviewBitmap = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgra32, null);
+                _rawPreviewBitmapW = width;
+                _rawPreviewBitmapH = height;
+                if (IsEditPreviewMode) OnPropertyChanged(nameof(ActivePreviewBitmap));
+            }
+
+            try
+            {
+                _rawPreviewBitmap.WritePixels(new Int32Rect(0, 0, width, height), bgra, width * 4, 0);
+            }
+            catch
+            {
+                // リサイズ遷移中の1フレーム不一致を無視
             }
         });
     }
@@ -843,6 +980,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _saveDebounceTimer.Stop();
         _orchestrator.StatusChanged -= OnOrchestratorStatusChanged;
         _orchestrator.PreviewFrameReady -= OnPreviewFrameReady;
+        _orchestrator.RawPreviewFrameReady -= OnRawPreviewFrameReady;
         _orchestrator.LogMessage -= AppendLog;
     }
 }

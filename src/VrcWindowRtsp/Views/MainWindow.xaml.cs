@@ -28,6 +28,7 @@ public partial class MainWindow : Window
         _trayIcon = CreateTrayIcon();
         _viewModel.NotifyUserRequested += OnNotifyUserRequested;
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        CropOverlay.CropEdited += _viewModel.ApplyCropEdges;
     }
 
     private Forms.NotifyIcon CreateTrayIcon()
@@ -138,6 +139,7 @@ public partial class MainWindow : Window
 
         _viewModel.NotifyUserRequested -= OnNotifyUserRequested;
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        CropOverlay.CropEdited -= _viewModel.ApplyCropEdges;
         _viewModel.Dispose();
 
         _trayIcon.Visible = false;

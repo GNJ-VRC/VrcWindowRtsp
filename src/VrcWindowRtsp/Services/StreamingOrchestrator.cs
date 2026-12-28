@@ -24,6 +24,7 @@ public sealed class StreamingOrchestrator : IDisposable
 
     private IReadOnlyList<EncoderCandidate>? _cachedEncoders;
     private volatile StreamStatus _status = StreamStatus.Idle;
+    private volatile bool _rawPreviewEnabled = true;
     private bool _disposed;
 
     public StreamStatus Status => _status;
@@ -35,8 +36,21 @@ public sealed class StreamingOrchestrator : IDisposable
     public double StreamElapsedSeconds => _pipeline?.ElapsedSeconds ?? 0;
     public bool IsMutingActive => _muter.IsRoutingActive;
 
+    /// <summary>元画面（クロップ前・枠編集モード）のプレビュー配信を有効にするか。</summary>
+    public bool RawPreviewEnabled
+    {
+        get => _rawPreviewEnabled;
+        set
+        {
+            _rawPreviewEnabled = value;
+            if (_streamVideoCapture != null) _streamVideoCapture.RawPreviewEnabled = value;
+            if (_previewVideoCapture != null) _previewVideoCapture.RawPreviewEnabled = value;
+        }
+    }
+
     public event Action<StreamStatus, string>? StatusChanged;
     public event Action<byte[], int, int>? PreviewFrameReady;
+    public event Action<byte[], int, int>? RawPreviewFrameReady;
     public event Action<string>? LogMessage;
 
     public StreamingOrchestrator(SettingsStore settingsStore, ProcessAudioMuter muter)
@@ -116,8 +130,12 @@ public sealed class StreamingOrchestrator : IDisposable
 
         try
         {
-            var cap = new WgcVideoCapture(target.Handle, config);
+            var cap = new WgcVideoCapture(target.Handle, config)
+            {
+                RawPreviewEnabled = _rawPreviewEnabled
+            };
             cap.PreviewFrameReady += OnPreviewFrame;
+            cap.RawPreviewFrameReady += OnRawPreviewFrame;
             cap.TargetClosed += () => LogMessage?.Invoke("プレビュー対象のウィンドウが閉じられました。");
             cap.Start();
             _previewVideoCapture = cap;
@@ -141,6 +159,7 @@ public sealed class StreamingOrchestrator : IDisposable
         if (prev != null)
         {
             prev.PreviewFrameReady -= OnPreviewFrame;
+            prev.RawPreviewFrameReady -= OnRawPreviewFrame;
             prev.Dispose();
         }
     }
@@ -204,8 +223,12 @@ public sealed class StreamingOrchestrator : IDisposable
                 _job = new ChildProcessJob();
 
                 // 1. 映像キャプチャ開始（WGC）
-                _streamVideoCapture = new WgcVideoCapture(target.Handle, transformConfig);
+                _streamVideoCapture = new WgcVideoCapture(target.Handle, transformConfig)
+                {
+                    RawPreviewEnabled = _rawPreviewEnabled
+                };
                 _streamVideoCapture.PreviewFrameReady += OnPreviewFrame;
+                _streamVideoCapture.RawPreviewFrameReady += OnRawPreviewFrame;
                 _streamVideoCapture.TargetClosed += OnTargetWindowClosed;
                 _streamVideoCapture.Start();
 
@@ -338,6 +361,7 @@ public sealed class StreamingOrchestrator : IDisposable
             if (video != null)
             {
                 video.PreviewFrameReady -= OnPreviewFrame;
+                video.RawPreviewFrameReady -= OnRawPreviewFrame;
                 video.TargetClosed -= OnTargetWindowClosed;
                 video.Dispose();
             }
@@ -374,6 +398,11 @@ public sealed class StreamingOrchestrator : IDisposable
     private void OnPreviewFrame(byte[] bgra, int width, int height)
     {
         PreviewFrameReady?.Invoke(bgra, width, height);
+    }
+
+    private void OnRawPreviewFrame(byte[] bgra, int width, int height)
+    {
+        RawPreviewFrameReady?.Invoke(bgra, width, height);
     }
 
     private void SetStatus(StreamStatus status, string message)
